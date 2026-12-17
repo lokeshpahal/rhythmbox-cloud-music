@@ -5,6 +5,7 @@ never load inside Rhythmbox itself. It listens on 127.0.0.1 only and answers:
 
   GET  /<token>/search?q=...          -> JSON list of songs from YouTube Music
   GET  /<token>/stream/<id>           -> the song's audio, passed through from YouTube
+  GET  /<token>/prepare/<id>          -> look a song up ahead of time so it starts at once
   GET  /<token>/status                -> {"signed_in": true|false}
   GET  /<token>/playlists             -> the signed-in person's playlists
   GET  /<token>/playlist/<id>         -> the songs in one of them
@@ -191,24 +192,44 @@ YDL_OPTS = {
 CHUNK = 1 << 20   # ask YouTube for 1 MB at a time, like its own player does
 
 
+_resolving, _preparing = {}, threading.Semaphore(2)
+
+
 def resolve(video_id, fresh=False):
     """The real audio address for a song, plus what is needed to fetch it."""
     with _streams_lock:
         hit = _streams.get(video_id)
         if hit and hit["until"] > time.time() and not fresh:
             return hit
-    import yt_dlp
-    with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
-        info = ydl.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)
-    if not info.get("url"):
-        raise RuntimeError("no playable audio found")
-    hit = {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
-           "size": info.get("filesize") or info.get("filesize_approx") or 0,
-           "mime": "audio/webm" if info.get("ext") == "webm" else "audio/mp4",
-           "until": time.time() + STREAM_TTL}
-    with _streams_lock:
-        _streams[video_id] = hit
-    return hit
+        mine = _resolving.setdefault(video_id, threading.Lock())
+    with mine:   # one lookup per song at a time: a play request waits for a running "prepare"
+        with _streams_lock:
+            hit = _streams.get(video_id)
+            if hit and hit["until"] > time.time() and not fresh:
+                return hit
+        import yt_dlp
+        with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
+            info = ydl.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)
+        if not info.get("url"):
+            raise RuntimeError("no playable audio found")
+        hit = {"url": info["url"], "headers": dict(info.get("http_headers") or {}),
+               "size": info.get("filesize") or info.get("filesize_approx") or 0,
+               "mime": "audio/webm" if info.get("ext") == "webm" else "audio/mp4",
+               "until": time.time() + STREAM_TTL}
+        with _streams_lock:
+            _streams[video_id] = hit
+        return hit
+
+
+def prepare(video_id):
+    """Look a song up before it is needed, so it starts at once when played. At most two at a time."""
+    if not _preparing.acquire(blocking=False):
+        return {"prepared": False}
+    try:
+        resolve(video_id)
+        return {"prepared": True}
+    finally:
+        _preparing.release()
 
 
 def fetch(ydl, src, start, end):
@@ -303,7 +324,10 @@ class Handler(BaseHTTPRequestHandler):
             if parts[1] == "playlists":
                 return self.send_json(playlists())
             if parts[1] == "playlist" and len(parts) == 3 and re.fullmatch(r"[\w-]{2,80}", parts[2]):
-                return self.send_json(playlist_songs(account(), parts[2]))
+                # signed out, public playlists still open (used by the developer check)
+                return self.send_json(playlist_songs(account() if signed_in() else ytmusic(), parts[2]))
+            if parts[1] == "prepare" and len(parts) == 3 and re.fullmatch(r"[\w-]{6,20}", parts[2]):
+                return self.send_json(prepare(parts[2]))
             if parts[1] == "stream" and len(parts) == 3 and re.fullmatch(r"[\w-]{6,20}", parts[2]):
                 return serve_stream(self, parts[2])
             return self.send_json({"error": "not found"}, 404)

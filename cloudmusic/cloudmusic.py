@@ -1,4 +1,5 @@
-"""Rhythmbox plugin: a "YouTube Music" entry in the side pane with search and playback.
+"""Rhythmbox plugin: a "YouTube Music" entry in the side pane with search and playback,
+plus one entry under it for each of the signed-in person's playlists.
 
 All network work is done by helper.py, which this plugin starts as a separate
 process (see that file). Here we only draw the page and hand Rhythmbox song
@@ -182,56 +183,44 @@ class YTMusicEntryType(RB.RhythmDBEntryType):
         return
 
 
-class YTMusicSource(RB.Source):
+def video_id(entry):
+    return entry.get_string(RB.RhythmDBPropType.LOCATION).rsplit("/", 1)[-1]
+
+
+class SongList(RB.Source):
+    """What the search page and every playlist page share: a list of songs and a status line."""
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.helper = None
-        self.api = None
-        self.request = 0       # number of the newest song-list request; older answers are dropped
-        self.playlist_ids = []
-        self.thumbs = {}       # song address -> cover picture address
-        self.built = False
+        self.ctx = None        # the plugin: shared helper connection, song type, cover pictures
         self.songs = None
+        self.request = 0       # number of the newest song-list request; older answers are dropped
 
-    def setup(self, helper):
-        self.helper = helper
-        self.api = Api(helper)
+    def build(self, ctx, *widgets):
+        """Lay out the page: the given widgets and a status line on top, the song list below."""
+        self.ctx = ctx
         shell = self.props.shell
-        db = shell.props.db
-
-        self.search = Gtk.SearchEntry(placeholder_text="Search YouTube Music for a song, artist or album", hexpand=True)
-        self.search.connect("activate", self.on_search)
         self.status = Gtk.Label(label="", xalign=0)
         self.status.get_style_context().add_class("dim-label")
-
-        self.songs = RB.EntryView(db=db, shell_player=shell.props.shell_player,
+        self.songs = RB.EntryView(db=shell.props.db, shell_player=shell.props.shell_player,
                                   is_drag_source=True, is_drag_dest=False)
         self.songs.append_column(RB.EntryViewColumn.TITLE, True)
         self.songs.append_column(RB.EntryViewColumn.ARTIST, True)
         self.songs.append_column(RB.EntryViewColumn.ALBUM, True)
         self.songs.append_column(RB.EntryViewColumn.DURATION, True)
         self.songs.set_model(self.props.query_model)
-        self.songs.connect("entry-activated", self.on_entry_activated)
+        self.songs.connect("entry-activated", lambda view, entry: shell.props.shell_player.play_entry(entry, self))
+        self.songs.connect("selection-changed", self.on_selection_changed)
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12, margin=6)
-        self.playlists = Gtk.ComboBoxText(no_show_all=True, tooltip_text="Your YouTube Music playlists")
-        self.playlists_changed = self.playlists.connect("changed", self.on_playlist_chosen)
-        self.sign = Gtk.Button(label="Sign in")
-        self.sign.connect("clicked", self.on_sign_clicked)
-        top.pack_start(self.search, True, True, 0)
-        top.pack_start(self.playlists, False, False, 0)
-        top.pack_start(self.status, False, False, 0)
-        top.pack_end(self.sign, False, False, 0)
+        for w in widgets:
+            top.pack_start(w, w.get_hexpand(), True, 0)
+        top.pack_start(self.status, not any(w.get_hexpand() for w in widgets), True, 0)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.pack_start(top, False, False, 0)
         box.pack_start(self.songs, True, True, 0)
         self.pack_start(box, True, True, 0)
         box.show_all()
-
-        self.art = RB.ExtDB(name="album-art")
-        shell.props.shell_player.connect("playing-song-changed", self.on_playing_changed)
-        self.built = True
-        GLib.timeout_add(1500, self.check_signed_in, 0)   # give the helper a moment to start
 
     # ---- what Rhythmbox asks a page ----
     def do_get_entry_view(self):
@@ -246,20 +235,11 @@ class YTMusicSource(RB.Source):
     def do_can_pause(self):
         return True
 
-    def do_selected(self):
-        if self.built:
-            self.search.grab_focus()
-
-    # ---- search ----
-    def on_search(self, entry):
-        self.run_search(entry.get_text().strip())
-
-    def run_search(self, text, then=None):
-        if not text:
-            return
-        self.choose_playlist(-1)
-        self.load_songs("/search?q=" + urllib.parse.quote(text), "Searching…",
-                        lambda n: f"{n} songs for “{text}”" if n else f"Nothing found for “{text}”", then)
+    # ---- songs ----
+    def on_selection_changed(self, view):
+        chosen = view.get_selected_entries()
+        if len(chosen) == 1:           # a single click: get it ready so a double click starts at once
+            self.ctx.prepare(chosen[0])
 
     def load_songs(self, path, busy, summary, then=None):
         """Fetch a list of songs from the helper and show it. Only the newest request counts."""
@@ -278,7 +258,79 @@ class YTMusicSource(RB.Source):
             if then:
                 then(len(answer))
 
-        self.api.call(path, done)
+        self.ctx.api.call(path, done)
+
+    def show_songs(self, songs):
+        """Replace this page's list. A song is one entry however many pages show it."""
+        db = self.props.shell.props.db
+        model = self.props.query_model
+        for row in list(model):
+            model.remove_entry(row[0])
+        for s in songs:
+            location = f"{self.ctx.helper.base}/stream/{s['id']}"
+            e = db.entry_lookup_by_location(location)
+            if e is None:
+                e = RB.RhythmDBEntry.new(db, self.ctx.entry_type, location)
+                db.entry_set(e, RB.RhythmDBPropType.TITLE, s["title"])
+                db.entry_set(e, RB.RhythmDBPropType.ARTIST, s["artist"] or "Unknown")
+                db.entry_set(e, RB.RhythmDBPropType.ALBUM, s["album"] or "Unknown")
+                if s.get("duration"):
+                    db.entry_set(e, RB.RhythmDBPropType.DURATION, int(s["duration"]))
+                if s.get("thumb"):
+                    self.ctx.thumbs[location] = s["thumb"]
+            model.add_entry(e, -1)
+        db.commit()
+
+
+class PlaylistSource(SongList):
+    """One playlist, shown under YouTube Music in the side pane. Its songs load when first opened."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.playlist_id = None
+        self.loaded = False
+
+    def setup(self, ctx, playlist_id):
+        self.playlist_id = playlist_id
+        refresh = Gtk.Button(label="Refresh")
+        refresh.connect("clicked", lambda b: self.load())
+        self.build(ctx, refresh)
+
+    def do_selected(self):
+        if not self.loaded:
+            self.load()
+
+    def load(self, then=None):
+        self.loaded = True
+        self.load_songs("/playlist/" + urllib.parse.quote(self.playlist_id), "Opening…",
+                        lambda n: f"{n} songs", then)
+
+
+class YTMusicSource(SongList):
+    """The main page: search, and the Sign in button that brings in the playlists."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.children = []
+        self.built = False
+
+    def setup(self, ctx):
+        self.search = Gtk.SearchEntry(placeholder_text="Search YouTube Music for a song, artist or album", hexpand=True)
+        self.search.connect("activate", lambda entry: self.run_search(entry.get_text().strip()))
+        self.sign = Gtk.Button(label="Sign in")
+        self.sign.connect("clicked", self.on_sign_clicked)
+        self.build(ctx, self.search, self.sign)
+        self.built = True
+        GLib.timeout_add(1500, self.check_signed_in, 0)   # give the helper a moment to start
+
+    def do_selected(self):
+        if self.built:
+            self.search.grab_focus()
+
+    def run_search(self, text, then=None):
+        if text:
+            self.load_songs("/search?q=" + urllib.parse.quote(text), "Searching…",
+                            lambda n: f"{n} songs for “{text}”" if n else f"Nothing found for “{text}”", then)
 
     # ---- signing in and playlists ----
     def check_signed_in(self, tries):
@@ -287,8 +339,8 @@ class YTMusicSource(RB.Source):
                 if tries < 5:
                     GLib.timeout_add(1500, self.check_signed_in, tries + 1)
             elif answer.get("signed_in"):
-                self.api.call("/playlists", self.on_playlists)
-        self.api.call("/status", done)
+                self.ctx.api.call("/playlists", self.on_playlists)
+        self.ctx.api.call("/status", done)
         return False
 
     def on_playlists(self, answer):
@@ -299,78 +351,34 @@ class YTMusicSource(RB.Source):
         self.set_playlists(answer, signed_in=True)
 
     def set_playlists(self, playlists, signed_in):
-        self.playlists.handler_block(self.playlists_changed)
-        self.playlists.remove_all()
-        self.playlist_ids = [p["id"] for p in playlists]
+        """Put one entry per playlist under this page in the side pane (replacing the old ones)."""
+        shell = self.props.shell
+        self.remove_playlists()
         for p in playlists:
-            self.playlists.append_text(p["title"] + (f"  ({p['count']})" if p.get("count") else ""))
-        self.playlists.handler_unblock(self.playlists_changed)
-        self.playlists.set_visible(bool(playlists))
+            child = GObject.new(PlaylistSource, shell=shell, name=p["title"], plugin=self.props.plugin,
+                                query_model=RB.RhythmDBQueryModel.new_empty(shell.props.db),
+                                entry_type=self.ctx.entry_type, icon=Gio.ThemedIcon.new("playlist-symbolic"))
+            child.setup(self.ctx, p["id"])
+            shell.append_display_page(child, self)
+            self.children.append(child)
+        if playlists:      # a row that has just gained its first children starts collapsed: open it
+            shell.props.display_page_tree.toggle_expanded(self)
         self.sign.set_label("Sign out" if signed_in else "Sign in")
 
-    def choose_playlist(self, index):
-        self.playlists.handler_block(self.playlists_changed)
-        self.playlists.set_active(index)
-        self.playlists.handler_unblock(self.playlists_changed)
-
-    def on_playlist_chosen(self, combo):
-        i = combo.get_active()
-        if 0 <= i < len(self.playlist_ids):
-            name = combo.get_active_text().rsplit("  (", 1)[0]
-            self.load_songs("/playlist/" + urllib.parse.quote(self.playlist_ids[i]), f"Opening {name}…",
-                            lambda n: f"{n} songs in {name}")
+    def remove_playlists(self):
+        for child in self.children:
+            child.delete_thyself()
+        self.children = []
 
     def on_sign_clicked(self, button):
         if button.get_label() == "Sign out":
-            self.api.call("/signout", lambda answer: self.set_playlists([], signed_in=False), {})
+            self.ctx.api.call("/signout", lambda answer: self.set_playlists([], signed_in=False), {})
             return self.status.set_text("Signed out.")
-        return SignInDialog(self.props.shell.props.window, self.api, self.signed_in)
+        return SignInDialog(self.props.shell.props.window, self.ctx.api, self.signed_in)
 
     def signed_in(self, playlists):
         self.set_playlists(playlists, signed_in=True)
-        self.status.set_text(f"Signed in. {len(playlists)} playlists.")
-
-    def show_songs(self, songs):
-        db = self.props.shell.props.db
-        etype = self.props.entry_type
-        playing = self.props.shell.props.shell_player.get_playing_entry()
-        keep = playing.get_string(RB.RhythmDBPropType.LOCATION) if playing and playing.get_entry_type() == etype else None
-        model = self.props.query_model
-        for row in list(model):          # clear the old results, but never the song that is playing
-            if row[0].get_string(RB.RhythmDBPropType.LOCATION) != keep:
-                db.entry_delete(row[0])
-        db.commit()
-        for s in songs:
-            location = f"{self.helper.base}/stream/{s['id']}"
-            if location == keep or db.entry_lookup_by_location(location):
-                continue
-            e = RB.RhythmDBEntry.new(db, etype, location)
-            db.entry_set(e, RB.RhythmDBPropType.TITLE, s["title"])
-            db.entry_set(e, RB.RhythmDBPropType.ARTIST, s["artist"] or "Unknown")
-            db.entry_set(e, RB.RhythmDBPropType.ALBUM, s["album"] or "Unknown")
-            if s.get("duration"):
-                db.entry_set(e, RB.RhythmDBPropType.DURATION, int(s["duration"]))
-            if s.get("thumb"):
-                self.thumbs[location] = s["thumb"]
-            model.add_entry(e, -1)
-        db.commit()
-
-    def on_entry_activated(self, view, entry):
-        self.props.shell.props.shell_player.play_entry(entry, self)
-
-    # ---- cover picture for the playing song ----
-    def on_playing_changed(self, player, entry):
-        if not entry or entry.get_entry_type() != self.props.entry_type:
-            return
-        thumb = self.thumbs.get(entry.get_string(RB.RhythmDBPropType.LOCATION))
-        if not thumb:
-            return
-        try:
-            key = RB.ExtDBKey.create_storage("album", entry.get_string(RB.RhythmDBPropType.ALBUM))
-            key.add_field("artist", entry.get_string(RB.RhythmDBPropType.ARTIST))
-            self.art.store_uri(key, RB.ExtDBSourceType.SEARCH, thumb.replace("w120-h120", "w544-h544"))
-        except Exception as e:
-            log("cover picture:", e)
+        self.status.set_text(f"Signed in. Your {len(playlists)} playlists are in the side pane.")
 
 
 class CloudMusicPlugin(GObject.Object, Peas.Activatable):
@@ -385,51 +393,56 @@ class CloudMusicPlugin(GObject.Object, Peas.Activatable):
             self.helper.start()
         except Exception as e:
             log(e)
+        self.api = Api(self.helper)
+        self.thumbs = {}       # song address -> cover picture address
+        self.art = RB.ExtDB(name="album-art")
         self.entry_type = db.entry_type_get_by_name("cloudmusic-ytmusic")
         if not self.entry_type:
             self.entry_type = YTMusicEntryType()
             db.register_entry_type(self.entry_type)
-        model = RB.RhythmDBQueryModel.new_empty(db)
         self.source = GObject.new(YTMusicSource, shell=shell, name="YouTube Music", plugin=self,
-                                  query_model=model, entry_type=self.entry_type,
+                                  query_model=RB.RhythmDBQueryModel.new_empty(db), entry_type=self.entry_type,
                                   icon=Gio.ThemedIcon.new("folder-music-symbolic"))
         shell.register_entry_type_for_source(self.source, self.entry_type)
-        self.source.setup(self.helper)
+        self.source.setup(self)
         shell.append_display_page(self.source, RB.DisplayPageGroup.get_by_id("shared"))
+        self.playing_changed = shell.props.shell_player.connect("playing-song-changed", self.on_playing_changed)
         log("ready, helper at port", (self.helper.base or "").split(":")[-1].split("/")[0])
-
-        test = os.environ.get("CLOUDMUSIC_SELFTEST")   # e.g. CLOUDMUSIC_SELFTEST="daft punk" rhythmbox -n --dry-run
-        if test:
-            GLib.timeout_add_seconds(3, lambda: self.source.run_search(test, self.selftest) and False)
-        if os.environ.get("CLOUDMUSIC_SELFTEST_DIALOG"):
-            GLib.timeout_add_seconds(5, self.selftest_dialog)
-
-    def selftest_dialog(self):
-        """Developer check: open the sign-in dialog and submit junk, which must be refused with a message."""
-        dialog = self.source.on_sign_clicked(self.source.sign)
-        dialog.headers.get_buffer().set_text("accept: */*")
-        dialog.on_use_headers(None)
-        GLib.timeout_add_seconds(4, lambda: log("selftest dialog says:", dialog.message.get_text()) and False)
-        return False
-
-    def selftest(self, found):
-        """Developer check: report the search, and with CLOUDMUSIC_SELFTEST_PLAY=1 play the first song muted."""
-        log("selftest found", found, "songs")
-        if not found or not os.environ.get("CLOUDMUSIC_SELFTEST_PLAY"):
-            return
-        player = self.object.props.shell_player
-        player.set_volume(0.0)
-        player.play_entry(self.source.props.query_model[0][0], self.source)
-        GLib.timeout_add_seconds(14, lambda: log("selftest playing:", player.get_playing()[1],
-                                                 "position:", player.get_playing_time()[1], "s") and False)
+        if os.environ.get("CLOUDMUSIC_SELFTEST"):
+            import selftest
+            selftest.run(self)
 
     def do_deactivate(self):
-        db = self.object.props.db
-        db.entry_delete_by_type(self.entry_type)
-        db.commit()
+        shell = self.object
+        shell.props.shell_player.disconnect(self.playing_changed)
+        self.source.remove_playlists()
+        shell.props.db.entry_delete_by_type(self.entry_type)
+        shell.props.db.commit()
         self.source.delete_thyself()
         self.source = None
         self.helper.stop()
 
+    def ours(self, entry):
+        return entry is not None and entry.get_entry_type() == self.entry_type
 
-GObject.type_register(YTMusicSource)
+    def prepare(self, entry):
+        """Ask the helper to look a song up now, so it starts at once when it is played."""
+        if self.ours(entry):
+            self.api.call("/prepare/" + video_id(entry), lambda answer: None)
+
+    def on_playing_changed(self, player, entry):
+        if not self.ours(entry):
+            return
+        try:                                   # get the song after this one ready while this one plays
+            page = player.get_playing_source()
+            self.prepare(page.props.query_model.get_next_from_entry(entry) if page else None)
+        except Exception as e:
+            log("preparing next song:", e)
+        thumb = self.thumbs.get(entry.get_string(RB.RhythmDBPropType.LOCATION))
+        if thumb:                              # cover picture for the playing song
+            try:
+                key = RB.ExtDBKey.create_storage("album", entry.get_string(RB.RhythmDBPropType.ALBUM))
+                key.add_field("artist", entry.get_string(RB.RhythmDBPropType.ARTIST))
+                self.art.store_uri(key, RB.ExtDBSourceType.SEARCH, thumb.replace("w120-h120", "w544-h544"))
+            except Exception as e:
+                log("cover picture:", e)
