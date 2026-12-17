@@ -1,0 +1,8 @@
+[Plugin]
+Loader=python3
+Module=cloudmusic
+IAge=2
+Depends=rb
+Name=Cloud Music
+Description=Search and play songs from YouTube Music inside Rhythmbox
+Copyright=MIT
